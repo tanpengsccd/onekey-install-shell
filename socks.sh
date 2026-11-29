@@ -97,7 +97,7 @@ GOST v3 SOCKS5 服务一键安装与管理脚本
 适配: Debian 11 / 12 / 13 与 Ubuntu
 
 用法:
-  bash <(curl -fsSL https://iilog.com/socks.sh) [选项]
+  bash <(curl -fsSL iilog.com/socks.sh) [选项]
 
 模式说明:
   - 不带参数运行       未安装时进入交互式配置向导；已安装时进入交互式运维菜单
@@ -130,20 +130,20 @@ GOST v3 SOCKS5 服务一键安装与管理脚本
 
 示例:
   # 交互式配置或管理菜单
-  bash <(curl -fsSL https://iilog.com/socks.sh)
+  bash <(curl -fsSL iilog.com/socks.sh)
 
   # 全自动随机高端口 + 随机强账密一键部署
-  bash <(curl -fsSL https://iilog.com/socks.sh) -y
+  bash <(curl -fsSL iilog.com/socks.sh) -y
 
   # 一键指定端口与账密安装
-  bash <(curl -fsSL https://iilog.com/socks.sh) -p 20808 -u myuser -P MyStrongPass123
+  bash <(curl -fsSL iilog.com/socks.sh) -p 20808 -u myuser -P MyStrongPass123
 
   # 限定来源 IP 白名单并指定出口 IP
-  bash <(curl -fsSL https://iilog.com/socks.sh) -p 20808 --allow-ip 1.2.3.4,5.6.0.0/16 --out-ip 198.51.100.10
+  bash <(curl -fsSL iilog.com/socks.sh) -p 20808 --allow-ip 1.2.3.4,5.6.0.0/16 --out-ip 198.51.100.10
 
   # 查看连接信息 / 卸载服务
-  bash <(curl -fsSL https://iilog.com/socks.sh) --info
-  bash <(curl -fsSL https://iilog.com/socks.sh) --uninstall
+  bash <(curl -fsSL iilog.com/socks.sh) --info
+  bash <(curl -fsSL iilog.com/socks.sh) --uninstall
 EOF
 }
 
