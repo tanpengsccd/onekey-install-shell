@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# GOST v3 SOCKS5 代理服务一键安装与管理脚本
+# GOST v3 代理服务一键安装与管理脚本 (支持 SOCKS5 / Shadowsocks)
 # 适用系统: Debian 11 (bullseye) / 12 (bookworm) / 13 (trixie) 及 Ubuntu 各版本
 # 功能说明:
-#   - 基于 GOST v3 单二进制部署标准 SOCKS5 服务 (默认开启 TCP + UDP Associate)
+#   - 基于 GOST v3 单二进制部署标准 SOCKS5 或 Shadowsocks (AEAD / SS-2022) 服务
 #   - 支持无参进入交互式配置向导 / 运维管理菜单 (兼容 bash <(curl ...) 与管道调用)
 #   - 支持命令行参数或 -y 一键非交互式安装与增量修改配置
-#   - 默认随机未占用高端口 (10000-60000) + 随机高强度账密，支持 --no-auth 与 IP 白名单
-#   - 支持指定监听地址、出站网卡/源 IP、NAT 公网 IP 及 UDP 中继端口池
+#   - SOCKS5: 默认随机未占用高端口 (10000-60000) + 随机高强度账密 + TCP/UDP 端口池 + NAT 公网适配
+#   - Shadowsocks: 支持 aes-256-gcm / aes-128-gcm / chacha20-ietf-poly1305 / SS-2022，TCP+UDP 复用单端口
+#   - 支持指定监听地址、客户端来源 IP/CIDR 白名单、出站网卡/源 IP
 #   - 独立 gost-socks.service 与 /etc/gost-socks 配置目录，自动联动 ufw / firewalld
-#   - 输出标准 socks5:// 链接、Clash/Mihomo 节点配置、Telegram 一键代理链接与 curl 测试命令
+#   - 输出标准分享链接 (socks5:// 或 ss://)、Clash/Mihomo 节点配置、Telegram/验证命令
 # ==============================================================================
 
 set -euo pipefail
 
 # 常量与路径定义
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 SERVICE_NAME="gost-socks"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 GOST_BIN="/usr/local/bin/gost"
@@ -24,6 +25,7 @@ CONFIG_FILE="${CONFIG_DIR}/config.yaml"
 ENV_FILE="${CONFIG_DIR}/socks.env"
 GITHUB_REPO="go-gost/gost"
 FALLBACK_GOST_VERSION="v3.3.3"
+DEFAULT_SS_METHOD="aes-256-gcm"
 UDP_PORT_SPAN=64
 
 # 运行时状态与命令行入参缓存
@@ -35,6 +37,8 @@ SKIP_FIREWALL="false"
 GH_PROXY=""
 TARGET_VERSION=""
 
+ARG_PROTO=""           # "socks5" | "ss" | ""
+ARG_METHOD=""
 ARG_PORT=""
 ARG_LISTEN=""
 ARG_LISTEN_SET="false"
@@ -51,6 +55,8 @@ ARG_PUBLIC_IP=""
 ARG_PUBLIC_IP_SET="false"
 
 # 最终生效配置变量
+SOCKS_PROTO="socks5"
+SOCKS_METHOD=""
 SOCKS_PORT=""
 SOCKS_LISTEN=""
 SOCKS_AUTH="true"
@@ -93,7 +99,7 @@ die()     { error "$*"; exit 1; }
 
 usage() {
     cat <<'EOF'
-GOST v3 SOCKS5 服务一键安装与管理脚本
+GOST v3 代理服务一键安装与管理脚本 (支持 SOCKS5 / Shadowsocks)
 适配: Debian 11 / 12 / 13 与 Ubuntu
 
 用法:
@@ -103,43 +109,55 @@ GOST v3 SOCKS5 服务一键安装与管理脚本
   - 不带参数运行       未安装时进入交互式配置向导；已安装时进入交互式运维菜单
   - 带配置参数或 -y    直接执行一键非交互部署（未指定的端口/账密自动生成或保留原值）
 
-配置选项:
-  -p, --port <端口>          设置 SOCKS5 监听端口 (1-65535，新装默认: 10000-60000 随机空闲端口)
-  -u, --user <用户名>        设置认证用户名 (新装默认: 随机生成)
-  -P, --pass <密码>          设置认证密码 (新装默认: 随机生成 18 位高强度密码)
-      --no-auth              禁用账密认证 (免密访问，公网监听时建议配合 --allow-ip)
+协议与通用配置选项:
+      --proto <socks5|ss>    选择代理协议: socks5 (默认) 或 ss / shadowsocks
+  -p, --port <端口>          设置监听端口 (1-65535，新装默认: 10000-60000 随机空闲端口)
+  -P, --pass <密码/密钥>     设置 SOCKS5 密码或 Shadowsocks 密码/密钥 (新装默认自动生成)
   -l, --listen <IP>          设置监听 IP 地址 (默认: 双栈监听全部网卡，传 all 恢复双栈)
-      --no-udp               禁用 UDP Associate 转发 (默认开启 TCP + UDP)
-      --udp-range <MIN-MAX>  自定义 UDP 中继端口池范围 (默认: <PORT>-<PORT+63>)
+      --no-udp               禁用 UDP 转发 (默认开启 TCP + UDP)
       --allow-ip <CIDR,...>  设置来源客户端 IP/CIDR 白名单，多个用逗号分隔 (传 none 清空)
       --interface <网卡名>   指定出站流量绑定的网卡名称，如 eth0 / wgcf (传 none 清空)
       --out-ip <IP>          指定出站流量绑定的源 IP 地址 (传 none 清空)
-      --public-ip <IP>       显式指定公网 IP (用于云厂商 NAT 机器 UDP 回包及展示，传 auto 自动探测)
+      --public-ip <IP>       显式指定公网 IP (用于展示及 SOCKS5 NAT UDP 回包，传 auto 自动探测)
       --gh-proxy <URL>       指定 GitHub 下载加速前缀 (例如: https://gh-proxy.com/)
       --version <TAG>        指定安装的 gost v3 版本 (例如: v3.3.3，默认最新稳定版)
       --no-firewall          跳过自动配置 ufw / firewalld 防火墙规则
   -y, --auto                 非交互全自动安装 (全部采用默认/随机安全参数)
   -i, --interactive          强制进入交互式配置向导
 
+SOCKS5 专属选项:
+  -u, --user <用户名>        设置 SOCKS5 认证用户名 (新装默认: 随机生成)
+      --no-auth              禁用 SOCKS5 账密认证 (公网监听时建议配合 --allow-ip)
+      --udp-range <MIN-MAX>  自定义 SOCKS5 UDP 中继端口池范围 (默认: <PORT>-<PORT+63>)
+
+Shadowsocks 专属选项:
+  -m, --method <加密算法>    设置 Shadowsocks 加密算法 (传入此项自动切换为 --proto ss)
+                             支持: aes-256-gcm (默认) / aes-128-gcm / chacha20-ietf-poly1305 /
+                                   2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm
+                             注: Shadowsocks 的 TCP 与 UDP 复用同一个监听端口，无需 --udp-range
+
 管理选项:
-      --status, --info       查看服务状态及客户端连接信息 (socks5:// / Clash / TG / curl)
+      --status, --info       查看服务状态及客户端连接信息 (分享链接 / Clash / TG / 验证命令)
       --restart              重启 gost-socks 服务
       --update               升级 gost 二进制内核至最新 v3 版本
       --uninstall            卸载 gost-socks 服务并清理配置与防火墙规则
   -h, --help                 显示此帮助信息
 
 示例:
-  # 交互式配置或管理菜单
+  # 交互式配置或管理菜单 (可选 SOCKS5 或 Shadowsocks)
   bash <(curl -fsSL iilog.com/socks.sh)
 
-  # 全自动随机高端口 + 随机强账密一键部署
+  # 一键部署 SOCKS5 (随机高端口 + 随机强账密)
   bash <(curl -fsSL iilog.com/socks.sh) -y
 
-  # 一键指定端口与账密安装
-  bash <(curl -fsSL iilog.com/socks.sh) -p 20808 -u myuser -P MyStrongPass123
+  # 一键部署 SOCKS5 (指定端口、账密与白名单)
+  bash <(curl -fsSL iilog.com/socks.sh) -p 20808 -u myuser -P MyStrongPass123 --allow-ip 1.2.3.4
 
-  # 限定来源 IP 白名单并指定出口 IP
-  bash <(curl -fsSL iilog.com/socks.sh) -p 20808 --allow-ip 1.2.3.4,5.6.0.0/16 --out-ip 198.51.100.10
+  # 一键部署 Shadowsocks (默认 aes-256-gcm，TCP+UDP 单端口，适合 NAT VPS)
+  bash <(curl -fsSL iilog.com/socks.sh) --proto ss -p 8101
+
+  # 一键部署 Shadowsocks 2022 (自动生成符合位宽的 Base64 密钥)
+  bash <(curl -fsSL iilog.com/socks.sh) --proto ss -p 8101 -m 2022-blake3-aes-128-gcm
 
   # 查看连接信息 / 卸载服务
   bash <(curl -fsSL iilog.com/socks.sh) --info
@@ -201,6 +219,61 @@ validate_no_control_chars() {
     [[ ! "$val" =~ [[:cntrl:]] ]]
 }
 
+normalize_proto() {
+    local raw
+    raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$raw" in
+        socks5|socks)   printf 'socks5' ;;
+        ss|shadowsocks) printf 'ss' ;;
+        *) return 1 ;;
+    esac
+}
+
+normalize_ss_method() {
+    local raw
+    raw="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    case "$raw" in
+        aes-256-gcm|aes-128-gcm|chacha20-ietf-poly1305|2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm)
+            printf '%s' "$raw"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+ss_method_required_key_bytes() {
+    case "$1" in
+        2022-blake3-aes-128-gcm) printf '16' ;;
+        2022-blake3-aes-256-gcm) printf '32' ;;
+        *) printf '0' ;;
+    esac
+}
+
+decode_base64_len() {
+    local b64="$1"
+    local raw_len=""
+    [[ -n "$b64" ]] || return 1
+    # 校验仅含合法 Base64 字符
+    [[ "$b64" =~ ^[A-Za-z0-9+/]+=*$ ]] || return 1
+    if raw_len="$(printf '%s' "$b64" | base64 -d 2>/dev/null | wc -c | tr -d '[:space:]')"; then
+        [[ "$raw_len" =~ ^[0-9]+$ ]] && (( raw_len > 0 )) && { printf '%s' "$raw_len"; return 0; }
+    fi
+    if raw_len="$(printf '%s' "$b64" | base64 -D 2>/dev/null | wc -c | tr -d '[:space:]')"; then
+        [[ "$raw_len" =~ ^[0-9]+$ ]] && (( raw_len > 0 )) && { printf '%s' "$raw_len"; return 0; }
+    fi
+    return 1
+}
+
+validate_ss2022_key() {
+    local method="$1"
+    local key="$2"
+    local req_bytes
+    req_bytes="$(ss_method_required_key_bytes "$method")"
+    (( req_bytes == 0 )) && return 0
+    local actual_bytes=""
+    actual_bytes="$(decode_base64_len "$key" 2>/dev/null || true)"
+    [[ "$actual_bytes" == "$req_bytes" ]]
+}
+
 normalize_gh_proxy() {
     local prefix="$1"
     [[ -z "$prefix" ]] && { printf ''; return 0; }
@@ -211,6 +284,19 @@ normalize_gh_proxy() {
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --proto|--protocol)
+                [[ $# -ge 2 ]] || die "选项 $1 需要一个协议参数 (socks5 或 ss)"
+                ARG_PROTO="$(normalize_proto "$2")" || die "不支持的协议: $2 (仅支持 socks5 或 ss)"
+                HAS_CONFIG_ARGS="true"
+                shift 2
+                ;;
+            -m|--method|--cipher)
+                [[ $# -ge 2 ]] || die "选项 $1 需要一个加密算法参数"
+                ARG_METHOD="$(normalize_ss_method "$2")" \
+                    || die "不支持的 Shadowsocks 加密算法: $2 (支持: aes-256-gcm, aes-128-gcm, chacha20-ietf-poly1305, 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm)"
+                HAS_CONFIG_ARGS="true"
+                shift 2
+                ;;
             -p|--port)
                 [[ $# -ge 2 ]] || die "选项 $1 需要一个端口号参数"
                 validate_port "$2" || die "无效的端口号: $2 (范围 1-65535)"
@@ -229,7 +315,7 @@ parse_args() {
                 ;;
             -P|--pass|--password)
                 [[ $# -ge 2 ]] || die "选项 $1 需要一个密码参数"
-                [[ -n "$2" ]] || die "密码不能为空 (如需免密请使用 --no-auth)"
+                [[ -n "$2" ]] || die "密码不能为空"
                 validate_no_control_chars "$2" || die "密码包含非法控制字符"
                 ARG_PASS="$2"
                 ARG_AUTH_MODE="auth"
@@ -363,8 +449,24 @@ parse_args() {
         esac
     done
 
+    # 传入 -m/--method 时自动隐含选择 Shadowsocks
+    if [[ -n "$ARG_METHOD" ]]; then
+        if [[ "$ARG_PROTO" == "socks5" ]]; then
+            die "SOCKS5 模式不支持 -m/--method (该选项仅用于 Shadowsocks)"
+        fi
+        ARG_PROTO="ss"
+    fi
+
     if [[ "$ARG_AUTH_MODE" == "no-auth" && ( -n "$ARG_USER" || -n "$ARG_PASS" ) ]]; then
         die "--no-auth 不能与 -u/--user 或 -P/--pass 同时使用"
+    fi
+
+    if [[ "$ARG_PROTO" == "ss" ]]; then
+        [[ "$ARG_AUTH_MODE" != "no-auth" ]] || die "Shadowsocks 模式不支持 --no-auth，请使用加密算法与密码"
+        [[ -z "$ARG_USER" ]] || die "Shadowsocks 模式不使用用户名 (-u)，请用 -m 指定加密算法、-P 指定密码"
+        if [[ -n "$ARG_UDP_RANGE" ]]; then
+            warn "Shadowsocks 的 UDP 转发直接复用监听端口，将忽略 --udp-range 参数"
+        fi
     fi
 }
 
@@ -406,13 +508,13 @@ detect_os() {
     local raw_arch
     raw_arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
     case "$raw_arch" in
-        amd64|x86_64)       GOST_ARCH="amd64" ;;
-        arm64|aarch64)      GOST_ARCH="arm64" ;;
-        armhf|armv7l|armv7) GOST_ARCH="armv7" ;;
-        armel|armv6l|armv6) GOST_ARCH="armv6" ;;
-        i386|i686|x86)      GOST_ARCH="386" ;;
-        riscv64)            GOST_ARCH="riscv64" ;;
-        s390x)              GOST_ARCH="s390x" ;;
+        amd64|x86_64)        GOST_ARCH="amd64" ;;
+        arm64|aarch64)       GOST_ARCH="arm64" ;;
+        armhf|armv7l|armv7)  GOST_ARCH="armv7" ;;
+        armel|armv6l|armv6)  GOST_ARCH="armv6" ;;
+        i386|i686|x86)       GOST_ARCH="386" ;;
+        riscv64)             GOST_ARCH="riscv64" ;;
+        s390x)               GOST_ARCH="s390x" ;;
         loong64|loongarch64) GOST_ARCH="loong64" ;;
         *) die "不支持的 CPU 架构: ${raw_arch}" ;;
     esac
@@ -424,7 +526,9 @@ ensure_base_tools() {
     local missing=()
     command -v curl >/dev/null 2>&1 || missing+=("curl")
     command -v tar >/dev/null 2>&1 || missing+=("tar")
-    command -v sha256sum >/dev/null 2>&1 || missing+=("coreutils")
+    if ! command -v sha256sum >/dev/null 2>&1 || ! command -v base64 >/dev/null 2>&1; then
+        missing+=("coreutils")
+    fi
     command -v ss >/dev/null 2>&1 || missing+=("iproute2")
 
     if [[ ! -d /etc/ssl/certs ]]; then
@@ -470,6 +574,26 @@ random_username() {
     printf 'sk_%s' "${suffix:0:6}"
 }
 
+random_base64_key() {
+    local bytes="$1"
+    head -c "$bytes" /dev/urandom | base64 | tr -d '\n'
+}
+
+generate_ss_default_password() {
+    local method="$1"
+    local req_bytes
+    req_bytes="$(ss_method_required_key_bytes "$method")"
+    if (( req_bytes > 0 )); then
+        random_base64_key "$req_bytes"
+    else
+        random_alnum 18
+    fi
+}
+
+base64_encode_str() {
+    printf '%s' "$1" | base64 | tr -d '\n'
+}
+
 is_port_in_use() {
     local port="$1"
     if command -v ss >/dev/null 2>&1; then
@@ -509,28 +633,43 @@ compute_default_udp_range() {
 }
 
 pick_random_free_port() {
+    local proto="${1:-socks5}"
     local attempt port max_p
     for (( attempt = 0; attempt < 80; attempt++ )); do
         port=$(( 10000 + (RANDOM * 32768 + RANDOM) % 50000 ))
-        max_p=$(( port + UDP_PORT_SPAN - 1 ))
-        if ! is_port_in_use "$port" && is_port_range_free "$port" "$max_p"; then
-            printf '%s' "$port"
-            return 0
+        if [[ "$proto" == "ss" ]]; then
+            if ! is_port_in_use "$port"; then
+                printf '%s' "$port"
+                return 0
+            fi
+        else
+            max_p=$(( port + UDP_PORT_SPAN - 1 ))
+            if ! is_port_in_use "$port" && is_port_range_free "$port" "$max_p"; then
+                printf '%s' "$port"
+                return 0
+            fi
         fi
     done
     printf '20808'
 }
 
-# 读取已有持久化状态
+# 读取已有持久化状态 (兼容 v1.0.0 未包含 SOCKS_PROTO/SOCKS_METHOD 的 socks.env)
 load_existing_env() {
+    OLD_PROTO=""
     OLD_PORT=""
     OLD_UDP="false"
     OLD_UDP_MIN=""
     OLD_UDP_MAX=""
 
+    SOCKS_PROTO="socks5"
+    SOCKS_METHOD=""
+
     if [[ -r "$ENV_FILE" ]]; then
         # shellcheck disable=SC1090
         source "$ENV_FILE"
+        SOCKS_PROTO="${SOCKS_PROTO:-socks5}"
+        SOCKS_METHOD="${SOCKS_METHOD:-}"
+        OLD_PROTO="$SOCKS_PROTO"
         OLD_PORT="${SOCKS_PORT:-}"
         OLD_UDP="${SOCKS_UDP:-false}"
         OLD_UDP_MIN="${SOCKS_UDP_MIN:-}"
@@ -545,6 +684,8 @@ save_env_file() {
     chmod 0600 "$tmp_env"
     {
         echo "# Generated by socks.sh - DO NOT EDIT MANUALLY"
+        printf 'SOCKS_PROTO=%q\n' "$SOCKS_PROTO"
+        printf 'SOCKS_METHOD=%q\n' "$SOCKS_METHOD"
         printf 'SOCKS_PORT=%q\n' "$SOCKS_PORT"
         printf 'SOCKS_LISTEN=%q\n' "$SOCKS_LISTEN"
         printf 'SOCKS_AUTH=%q\n' "$SOCKS_AUTH"
@@ -755,50 +896,95 @@ generate_gost_yaml() {
     fi
 
     {
-        echo "# Generated by socks.sh"
+        echo "# Generated by socks.sh (protocol: ${SOCKS_PROTO})"
         echo "services:"
-        echo "  - name: socks5"
-        echo "    addr: $(yaml_quote "$listen_addr")"
-        if [[ -n "$SOCKS_OUTBOUND" ]]; then
-            echo "    interface: $(yaml_quote "$SOCKS_OUTBOUND")"
-        fi
-        if [[ "$has_whitelist" == "true" ]]; then
-            echo "    admission: client-allowlist"
-        fi
-        echo "    handler:"
-        echo "      type: socks5"
-        if [[ "$SOCKS_AUTH" == "true" ]]; then
-            echo "      auther: socks-auth"
-        fi
-        echo "      metadata:"
-        echo "        notls: true"
-        if [[ "$SOCKS_UDP" == "true" ]]; then
-            echo "        udp: true"
-            echo "        udpBufferSize: 65535"
-            if [[ -n "$SOCKS_UDP_MIN" && -n "$SOCKS_UDP_MAX" ]]; then
-                echo "        \"udp.minPort\": ${SOCKS_UDP_MIN}"
-                echo "        \"udp.maxPort\": ${SOCKS_UDP_MAX}"
+
+        if [[ "$SOCKS_PROTO" == "ss" ]]; then
+            echo "  - name: ss-tcp"
+            echo "    addr: $(yaml_quote "$listen_addr")"
+            if [[ -n "$SOCKS_OUTBOUND" ]]; then
+                echo "    interface: $(yaml_quote "$SOCKS_OUTBOUND")"
             fi
-            if [[ -n "$effective_public_ip" ]]; then
-                echo "        publicAddr: $(yaml_quote "$effective_public_ip")"
+            if [[ "$has_whitelist" == "true" ]]; then
+                echo "    admission: client-allowlist"
+            fi
+            echo "    handler:"
+            echo "      type: ss"
+            echo "      auth:"
+            echo "        username: $(yaml_quote "$SOCKS_METHOD")"
+            echo "        password: $(yaml_quote "$SOCKS_PASS")"
+            echo "    listener:"
+            echo "      type: tcp"
+            if [[ -n "$SOCKS_OUTBOUND" ]]; then
+                echo "    metadata:"
+                echo "      interface: $(yaml_quote "$SOCKS_OUTBOUND")"
+            fi
+
+            if [[ "$SOCKS_UDP" == "true" ]]; then
+                echo "  - name: ss-udp"
+                echo "    addr: $(yaml_quote "$listen_addr")"
+                if [[ -n "$SOCKS_OUTBOUND" ]]; then
+                    echo "    interface: $(yaml_quote "$SOCKS_OUTBOUND")"
+                fi
+                if [[ "$has_whitelist" == "true" ]]; then
+                    echo "    admission: client-allowlist"
+                fi
+                echo "    handler:"
+                echo "      type: ssu"
+                echo "      auth:"
+                echo "        username: $(yaml_quote "$SOCKS_METHOD")"
+                echo "        password: $(yaml_quote "$SOCKS_PASS")"
+                echo "    listener:"
+                echo "      type: udp"
+                if [[ -n "$SOCKS_OUTBOUND" ]]; then
+                    echo "    metadata:"
+                    echo "      interface: $(yaml_quote "$SOCKS_OUTBOUND")"
+                fi
             fi
         else
-            echo "        udp: false"
-        fi
-        echo "    listener:"
-        echo "      type: tcp"
-        if [[ -n "$SOCKS_OUTBOUND" ]]; then
-            echo "    metadata:"
-            echo "      interface: $(yaml_quote "$SOCKS_OUTBOUND")"
-        fi
+            echo "  - name: socks5"
+            echo "    addr: $(yaml_quote "$listen_addr")"
+            if [[ -n "$SOCKS_OUTBOUND" ]]; then
+                echo "    interface: $(yaml_quote "$SOCKS_OUTBOUND")"
+            fi
+            if [[ "$has_whitelist" == "true" ]]; then
+                echo "    admission: client-allowlist"
+            fi
+            echo "    handler:"
+            echo "      type: socks5"
+            if [[ "$SOCKS_AUTH" == "true" ]]; then
+                echo "      auther: socks-auth"
+            fi
+            echo "      metadata:"
+            echo "        notls: true"
+            if [[ "$SOCKS_UDP" == "true" ]]; then
+                echo "        udp: true"
+                echo "        udpBufferSize: 65535"
+                if [[ -n "$SOCKS_UDP_MIN" && -n "$SOCKS_UDP_MAX" ]]; then
+                    echo "        \"udp.minPort\": ${SOCKS_UDP_MIN}"
+                    echo "        \"udp.maxPort\": ${SOCKS_UDP_MAX}"
+                fi
+                if [[ -n "$effective_public_ip" ]]; then
+                    echo "        publicAddr: $(yaml_quote "$effective_public_ip")"
+                fi
+            else
+                echo "        udp: false"
+            fi
+            echo "    listener:"
+            echo "      type: tcp"
+            if [[ -n "$SOCKS_OUTBOUND" ]]; then
+                echo "    metadata:"
+                echo "      interface: $(yaml_quote "$SOCKS_OUTBOUND")"
+            fi
 
-        if [[ "$SOCKS_AUTH" == "true" ]]; then
-            echo ""
-            echo "authers:"
-            echo "  - name: socks-auth"
-            echo "    auths:"
-            echo "      - username: $(yaml_quote "$SOCKS_USER")"
-            echo "        password: $(yaml_quote "$SOCKS_PASS")"
+            if [[ "$SOCKS_AUTH" == "true" ]]; then
+                echo ""
+                echo "authers:"
+                echo "  - name: socks-auth"
+                echo "    auths:"
+                echo "      - username: $(yaml_quote "$SOCKS_USER")"
+                echo "        password: $(yaml_quote "$SOCKS_PASS")"
+            fi
         fi
 
         if [[ "$has_whitelist" == "true" ]]; then
@@ -823,15 +1009,15 @@ generate_gost_yaml() {
 write_and_validate_config() {
     install -d -m 0700 "$CONFIG_DIR"
 
-    # 若服务端处于云厂商 VPC 1:1 NAT 环境 (本机网卡不含公网 IPv4)，自动填入 publicAddr 修复 UDP Associate
+    # SOCKS5 模式在云主机 VPC 1:1 NAT 环境下自动填入 publicAddr 修复 UDP Associate
     local effective_pub_ip="$SOCKS_PUBLIC_IP"
-    if [[ -z "$effective_pub_ip" && "$SOCKS_UDP" == "true" ]]; then
+    if [[ "$SOCKS_PROTO" == "socks5" && -z "$effective_pub_ip" && "$SOCKS_UDP" == "true" ]]; then
         if [[ "$SOCKS_LISTEN" != "127.0.0.1" && "$SOCKS_LISTEN" != "::1" ]]; then
             local detected_v4
             detected_v4="$(detect_public_ipv4)"
             if [[ -n "$detected_v4" ]] && ! is_local_interface_ipv4 "$detected_v4"; then
                 effective_pub_ip="$detected_v4"
-                info "检测到 NAT 云主机网络环境，已自动为 UDP Associate 关联公网地址: ${effective_pub_ip}"
+                info "检测到 NAT 云主机网络环境，已自动为 SOCKS5 UDP Associate 关联公网地址: ${effective_pub_ip}"
             fi
         fi
     fi
@@ -856,9 +1042,12 @@ write_and_validate_config() {
 }
 
 write_systemd_service() {
+    local desc="GOST SOCKS5 Proxy Service"
+    [[ "$SOCKS_PROTO" == "ss" ]] && desc="GOST Shadowsocks Proxy Service"
+
     cat >"$SERVICE_FILE" <<EOF
 [Unit]
-Description=GOST SOCKS5 Proxy Service
+Description=${desc}
 Documentation=https://gost.run/
 After=network-online.target
 Wants=network-online.target
@@ -933,7 +1122,7 @@ remove_firewall_ports() {
 configure_firewall() {
     [[ "$SKIP_FIREWALL" == "true" ]] && { info "已按参数跳过防火墙配置"; return 0; }
 
-    # 若端口发生变更，先清理旧防火墙规则
+    # 若端口或 UDP 规则发生变更，先清理旧防火墙规则
     if [[ -n "${OLD_PORT:-}" ]]; then
         if [[ "$OLD_PORT" != "$SOCKS_PORT" || "${OLD_UDP:-}" != "$SOCKS_UDP" || "${OLD_UDP_MIN:-}" != "$SOCKS_UDP_MIN" || "${OLD_UDP_MAX:-}" != "$SOCKS_UDP_MAX" ]]; then
             remove_firewall_ports "$OLD_PORT" "${OLD_UDP:-false}" "${OLD_UDP_MIN:-}" "${OLD_UDP_MAX:-}"
@@ -946,14 +1135,16 @@ configure_firewall() {
         return 0
     fi
 
-    local udp_ufw_spec="" udp_fw_spec=""
+    local udp_ufw_spec="" udp_fw_spec="" udp_label=""
     if [[ "$SOCKS_UDP" == "true" && -n "$SOCKS_UDP_MIN" && -n "$SOCKS_UDP_MAX" ]]; then
         if [[ "$SOCKS_UDP_MIN" == "$SOCKS_UDP_MAX" ]]; then
             udp_ufw_spec="${SOCKS_UDP_MIN}/udp"
             udp_fw_spec="${SOCKS_UDP_MIN}/udp"
+            udp_label="${SOCKS_UDP_MIN}"
         else
             udp_ufw_spec="${SOCKS_UDP_MIN}:${SOCKS_UDP_MAX}/udp"
             udp_fw_spec="${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}/udp"
+            udp_label="${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
         fi
     fi
 
@@ -962,7 +1153,7 @@ configure_firewall() {
         ufw allow "${SOCKS_PORT}/tcp" comment "gost-socks" >/dev/null
         if [[ -n "$udp_ufw_spec" ]]; then
             ufw allow "${udp_ufw_spec}" comment "gost-socks-udp" >/dev/null
-            success "UFW 已放行 TCP ${SOCKS_PORT} 与 UDP ${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
+            success "UFW 已放行 TCP ${SOCKS_PORT} 与 UDP ${udp_label}"
         else
             success "UFW 已放行 TCP ${SOCKS_PORT}"
         fi
@@ -974,15 +1165,15 @@ configure_firewall() {
         fi
         firewall-cmd --reload >/dev/null
         if [[ -n "$udp_fw_spec" ]]; then
-            success "firewalld 已放行 TCP ${SOCKS_PORT} 与 UDP ${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
+            success "firewalld 已放行 TCP ${SOCKS_PORT} 与 UDP ${udp_label}"
         else
             success "firewalld 已放行 TCP ${SOCKS_PORT}"
         fi
     else
-        if [[ "$SOCKS_UDP" == "true" ]]; then
-            warn "未检测到启用的 UFW/firewalld；如使用云服务器安全组，请放行 TCP ${SOCKS_PORT} 及 UDP ${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
+        if [[ -n "$udp_label" ]]; then
+            warn "未检测到启用的 UFW/firewalld；如使用云服务器安全组或 NAT 面板，请放行 TCP ${SOCKS_PORT} 及 UDP ${udp_label}"
         else
-            warn "未检测到启用的 UFW/firewalld；如使用云服务器安全组，请放行 TCP ${SOCKS_PORT}"
+            warn "未检测到启用的 UFW/firewalld；如使用云服务器安全组或 NAT 面板，请放行 TCP ${SOCKS_PORT}"
         fi
     fi
 }
@@ -995,47 +1186,92 @@ resolve_noninteractive_config() {
         load_existing_env
     fi
 
-    # 1. 端口
+    # 1. 协议
+    if [[ -n "$ARG_PROTO" ]]; then
+        SOCKS_PROTO="$ARG_PROTO"
+    elif [[ "$was_installed" == "true" && -n "$SOCKS_PROTO" ]]; then
+        :
+    else
+        SOCKS_PROTO="socks5"
+    fi
+
+    # 若沿用已有 ss 服务但本次传了 socks5 专属参数，进行保护校验
+    if [[ "$SOCKS_PROTO" == "ss" ]]; then
+        [[ "$ARG_AUTH_MODE" != "no-auth" ]] || die "当前服务为 Shadowsocks 模式，不支持 --no-auth (如需切换协议请加 --proto socks5)"
+        [[ -z "$ARG_USER" ]] || die "当前服务为 Shadowsocks 模式，不支持 -u/--user (如需切换协议请加 --proto socks5)"
+    fi
+
+    # 2. 端口
     if [[ -n "$ARG_PORT" ]]; then
         SOCKS_PORT="$ARG_PORT"
     elif [[ "$was_installed" == "true" && -n "$SOCKS_PORT" ]]; then
         :
     else
-        SOCKS_PORT="$(pick_random_free_port)"
+        SOCKS_PORT="$(pick_random_free_port "$SOCKS_PROTO")"
     fi
 
     if [[ "${OLD_PORT:-}" != "$SOCKS_PORT" ]] && is_port_in_use "$SOCKS_PORT"; then
         warn "端口 ${SOCKS_PORT} 当前已被占用，若非预期进程请使用 -p 更换其他端口"
     fi
 
-    # 2. 监听地址
+    # 3. 监听地址
     if [[ "$ARG_LISTEN_SET" == "true" ]]; then
         SOCKS_LISTEN="$ARG_LISTEN"
     elif [[ "$was_installed" != "true" ]]; then
         SOCKS_LISTEN=""
     fi
 
-    # 3. 认证与账密
-    if [[ "$ARG_AUTH_MODE" == "no-auth" ]]; then
-        SOCKS_AUTH="false"
-        SOCKS_USER=""
-        SOCKS_PASS=""
-    elif [[ "$ARG_AUTH_MODE" == "auth" ]]; then
+    # 4. 协议认证与加密参数
+    if [[ "$SOCKS_PROTO" == "ss" ]]; then
         SOCKS_AUTH="true"
-        SOCKS_USER="${ARG_USER:-${SOCKS_USER:-$(random_username)}}"
-        SOCKS_PASS="${ARG_PASS:-${SOCKS_PASS:-$(random_alnum 18)}}"
-    elif [[ "$was_installed" == "true" ]]; then
-        if [[ "$SOCKS_AUTH" == "true" ]]; then
-            [[ -n "$SOCKS_USER" ]] || SOCKS_USER="$(random_username)"
-            [[ -n "$SOCKS_PASS" ]] || SOCKS_PASS="$(random_alnum 18)"
+        SOCKS_USER=""
+
+        if [[ -n "$ARG_METHOD" ]]; then
+            SOCKS_METHOD="$ARG_METHOD"
+        elif [[ "$was_installed" == "true" && "${OLD_PROTO:-}" == "ss" && -n "$SOCKS_METHOD" ]]; then
+            :
+        else
+            SOCKS_METHOD="$DEFAULT_SS_METHOD"
+        fi
+
+        local req_bytes
+        req_bytes="$(ss_method_required_key_bytes "$SOCKS_METHOD")"
+        if [[ -n "$ARG_PASS" ]]; then
+            if (( req_bytes > 0 )) && ! validate_ss2022_key "$SOCKS_METHOD" "$ARG_PASS"; then
+                die "${SOCKS_METHOD} 要求密码为 ${req_bytes} 字节的 Base64 密钥 (可留空自动生成，或使用 openssl rand -base64 ${req_bytes})"
+            fi
+            SOCKS_PASS="$ARG_PASS"
+        elif [[ "$was_installed" == "true" && -n "$SOCKS_PASS" ]]; then
+            if (( req_bytes > 0 )) && ! validate_ss2022_key "$SOCKS_METHOD" "$SOCKS_PASS"; then
+                SOCKS_PASS="$(random_base64_key "$req_bytes")"
+                info "已为 ${SOCKS_METHOD} 自动生成新的 ${req_bytes} 字节 Base64 密钥"
+            fi
+        else
+            SOCKS_PASS="$(generate_ss_default_password "$SOCKS_METHOD")"
         fi
     else
-        SOCKS_AUTH="true"
-        SOCKS_USER="$(random_username)"
-        SOCKS_PASS="$(random_alnum 18)"
+        SOCKS_METHOD=""
+        if [[ "$ARG_AUTH_MODE" == "no-auth" ]]; then
+            SOCKS_AUTH="false"
+            SOCKS_USER=""
+            SOCKS_PASS=""
+        elif [[ "$ARG_AUTH_MODE" == "auth" ]]; then
+            SOCKS_AUTH="true"
+            SOCKS_USER="${ARG_USER:-${SOCKS_USER:-$(random_username)}}"
+            SOCKS_PASS="${ARG_PASS:-${SOCKS_PASS:-$(random_alnum 18)}}"
+        elif [[ "$was_installed" == "true" ]]; then
+            if [[ "$SOCKS_AUTH" == "true" ]]; then
+                [[ -n "$SOCKS_USER" ]] || SOCKS_USER="$(random_username)"
+                [[ -n "$SOCKS_PASS" ]] || SOCKS_PASS="$(random_alnum 18)"
+            fi
+        else
+            SOCKS_AUTH="true"
+            SOCKS_USER="$(random_username)"
+            SOCKS_PASS="$(random_alnum 18)"
+        fi
     fi
 
-    # 4. UDP 及端口范围
+    # 5. UDP 及端口范围
     if [[ -n "$ARG_UDP_MODE" ]]; then
         SOCKS_UDP="$ARG_UDP_MODE"
     elif [[ "$was_installed" != "true" ]]; then
@@ -1043,22 +1279,27 @@ resolve_noninteractive_config() {
     fi
 
     if [[ "$SOCKS_UDP" == "true" ]]; then
-        local range_str=""
-        if [[ -n "$ARG_UDP_RANGE" ]]; then
-            range_str="$ARG_UDP_RANGE"
-        elif [[ "$was_installed" == "true" && "${OLD_PORT:-}" == "$SOCKS_PORT" && -n "$SOCKS_UDP_MIN" && -n "$SOCKS_UDP_MAX" ]]; then
-            range_str="${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
+        if [[ "$SOCKS_PROTO" == "ss" ]]; then
+            SOCKS_UDP_MIN="$SOCKS_PORT"
+            SOCKS_UDP_MAX="$SOCKS_PORT"
         else
-            range_str="$(compute_default_udp_range "$SOCKS_PORT")"
+            local range_str=""
+            if [[ -n "$ARG_UDP_RANGE" ]]; then
+                range_str="$ARG_UDP_RANGE"
+            elif [[ "$was_installed" == "true" && "${OLD_PROTO:-socks5}" == "socks5" && "${OLD_PORT:-}" == "$SOCKS_PORT" && -n "$SOCKS_UDP_MIN" && -n "$SOCKS_UDP_MAX" ]]; then
+                range_str="${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
+            else
+                range_str="$(compute_default_udp_range "$SOCKS_PORT")"
+            fi
+            SOCKS_UDP_MIN="${range_str%-*}"
+            SOCKS_UDP_MAX="${range_str#*-}"
         fi
-        SOCKS_UDP_MIN="${range_str%-*}"
-        SOCKS_UDP_MAX="${range_str#*-}"
     else
         SOCKS_UDP_MIN=""
         SOCKS_UDP_MAX=""
     fi
 
-    # 5. IP 白名单 / 出站绑定 / 公网 IP
+    # 6. IP 白名单 / 出站绑定 / 公网 IP
     if [[ "$ARG_ALLOW_IPS_SET" == "true" ]]; then
         SOCKS_ALLOW_IPS="$ARG_ALLOW_IPS"
     elif [[ "$was_installed" != "true" ]]; then
@@ -1081,14 +1322,14 @@ resolve_noninteractive_config() {
 }
 
 check_security_posture() {
-    if [[ "$SOCKS_AUTH" == "false" && -z "$SOCKS_ALLOW_IPS" ]]; then
+    if [[ "$SOCKS_PROTO" == "socks5" && "$SOCKS_AUTH" == "false" && -z "$SOCKS_ALLOW_IPS" ]]; then
         if [[ "$SOCKS_LISTEN" != "127.0.0.1" && "$SOCKS_LISTEN" != "::1" ]]; then
             warn "安全风险提示: 当前已启用免密模式 (--no-auth) 且监听非回环地址、未限制 --allow-ip 白名单，极易被公网扫描滥用！"
         fi
     fi
 }
 
-# 交互式配置向导 (支持新装与已装修改配置)
+# 交互式配置向导 (支持新装与已装修改配置、协议切换)
 run_interactive_wizard() {
     local was_installed="false"
     if is_installed && [[ -r "$ENV_FILE" ]]; then
@@ -1099,19 +1340,44 @@ run_interactive_wizard() {
     echo ""
     echo -e "${BOLD}============================================================${NC}"
     if [[ "$was_installed" == "true" ]]; then
-        echo -e "${CYAN}  GOST v3 SOCKS5 服务配置向导 (修改现有配置)${NC}"
+        echo -e "${CYAN}  GOST v3 代理服务配置向导 (修改现有配置)${NC}"
     else
-        echo -e "${CYAN}  GOST v3 SOCKS5 服务交互式安装向导${NC}"
+        echo -e "${CYAN}  GOST v3 代理服务交互式安装向导${NC}"
     fi
     echo -e "${BOLD}============================================================${NC}"
     echo "  提示: 直接按回车键将使用括号内的推荐/当前默认值"
     echo ""
 
-    # 1. 监听端口
-    local default_port="${ARG_PORT:-${SOCKS_PORT:-$(pick_random_free_port)}}"
+    # 1. 选择协议
+    local def_proto="${ARG_PROTO:-${SOCKS_PROTO:-socks5}}"
+    local def_proto_num="1"
+    [[ "$def_proto" == "ss" ]] && def_proto_num="2"
+    echo "  可选协议:"
+    echo "    1) SOCKS5       (标准代理协议，通用兼容，支持账密/免密)"
+    echo "    2) Shadowsocks  (加密代理，支持 AEAD/SS-2022，TCP+UDP 单端口)"
+    while true; do
+        local proto_in
+        proto_in="$(prompt_input "1) 请选择代理协议 (1=SOCKS5, 2=Shadowsocks)" "$def_proto_num")"
+        case "$proto_in" in
+            1|socks5|socks)
+                SOCKS_PROTO="socks5"
+                break
+                ;;
+            2|ss|shadowsocks)
+                SOCKS_PROTO="ss"
+                break
+                ;;
+            *)
+                warn "无效选项，请输入 1 或 2"
+                ;;
+        esac
+    done
+
+    # 2. 监听端口
+    local default_port="${ARG_PORT:-${SOCKS_PORT:-$(pick_random_free_port "$SOCKS_PROTO")}}"
     while true; do
         local p_in
-        p_in="$(prompt_input "1) 请输入 SOCKS5 监听端口 (1-65535)" "$default_port")"
+        p_in="$(prompt_input "2) 请输入监听端口 (1-65535)" "$default_port")"
         if validate_port "$p_in"; then
             if [[ "${OLD_PORT:-}" != "$p_in" ]] && is_port_in_use "$p_in"; then
                 warn "端口 ${p_in} 当前已被占用，建议更换其他端口"
@@ -1125,85 +1391,162 @@ run_interactive_wizard() {
         warn "端口号无效，请输入 1-65535 之间的数字"
     done
 
-    # 2. 账密认证
-    local default_auth_yn="Y"
-    if [[ "$ARG_AUTH_MODE" == "no-auth" ]] || [[ "$was_installed" == "true" && "$SOCKS_AUTH" == "false" && "$ARG_AUTH_MODE" != "auth" ]]; then
-        default_auth_yn="N"
-    fi
-    local auth_in
-    auth_in="$(prompt_input "2) 是否启用用户名与密码认证? (Y/n)" "$default_auth_yn")"
-    if [[ "$auth_in" =~ ^[nN]$ ]]; then
-        SOCKS_AUTH="false"
-        SOCKS_USER=""
-        SOCKS_PASS=""
-    else
+    # 3. 协议专属认证或加密配置
+    if [[ "$SOCKS_PROTO" == "ss" ]]; then
         SOCKS_AUTH="true"
-        local def_user="${ARG_USER:-${SOCKS_USER:-$(random_username)}}"
-        local def_pass="${ARG_PASS:-${SOCKS_PASS:-$(random_alnum 18)}}"
-        SOCKS_USER="$(prompt_input "   请输入认证用户名" "$def_user")"
-        SOCKS_PASS="$(prompt_input "   请输入认证密码" "$def_pass")"
+        SOCKS_USER=""
+
+        local def_method="${ARG_METHOD:-${SOCKS_METHOD:-$DEFAULT_SS_METHOD}}"
+        local def_method_num="1"
+        case "$def_method" in
+            aes-256-gcm)             def_method_num="1" ;;
+            aes-128-gcm)             def_method_num="2" ;;
+            chacha20-ietf-poly1305)  def_method_num="3" ;;
+            2022-blake3-aes-128-gcm) def_method_num="4" ;;
+            2022-blake3-aes-256-gcm) def_method_num="5" ;;
+        esac
+
+        echo "  可选 Shadowsocks 加密算法:"
+        echo "    1) aes-256-gcm              (AEAD 通用推荐)"
+        echo "    2) aes-128-gcm              (AEAD 轻量高速)"
+        echo "    3) chacha20-ietf-poly1305   (适合无 AES-NI 的 ARM/低配机)"
+        echo "    4) 2022-blake3-aes-128-gcm  (SS-2022，16字节 Base64 密钥)"
+        echo "    5) 2022-blake3-aes-256-gcm  (SS-2022，32字节 Base64 密钥)"
+        while true; do
+            local m_in
+            m_in="$(prompt_input "3) 请选择加密算法 (1-5 或直接输入算法名)" "$def_method_num")"
+            case "$m_in" in
+                1) SOCKS_METHOD="aes-256-gcm"; break ;;
+                2) SOCKS_METHOD="aes-128-gcm"; break ;;
+                3) SOCKS_METHOD="chacha20-ietf-poly1305"; break ;;
+                4) SOCKS_METHOD="2022-blake3-aes-128-gcm"; break ;;
+                5) SOCKS_METHOD="2022-blake3-aes-256-gcm"; break ;;
+                *)
+                    if SOCKS_METHOD="$(normalize_ss_method "$m_in" 2>/dev/null)"; then
+                        break
+                    fi
+                    warn "不支持的加密算法: ${m_in}"
+                    ;;
+            esac
+        done
+
+        local req_bytes def_pass
+        req_bytes="$(ss_method_required_key_bytes "$SOCKS_METHOD")"
+        if [[ -n "$ARG_PASS" ]]; then
+            def_pass="$ARG_PASS"
+        elif [[ "$was_installed" == "true" && -n "$SOCKS_PASS" ]] && validate_ss2022_key "$SOCKS_METHOD" "$SOCKS_PASS"; then
+            def_pass="$SOCKS_PASS"
+        else
+            def_pass="$(generate_ss_default_password "$SOCKS_METHOD")"
+        fi
+
+        while true; do
+            local pass_in
+            if (( req_bytes > 0 )); then
+                pass_in="$(prompt_input "   请输入 ${SOCKS_METHOD} Base64 密钥 (${req_bytes}字节)" "$def_pass")"
+                if validate_ss2022_key "$SOCKS_METHOD" "$pass_in"; then
+                    SOCKS_PASS="$pass_in"
+                    break
+                fi
+                warn "密钥无效: ${SOCKS_METHOD} 需要解码后恰好 ${req_bytes} 字节的 Base64 字符串"
+            else
+                pass_in="$(prompt_input "   请输入 Shadowsocks 连接密码" "$def_pass")"
+                if [[ -n "$pass_in" ]] && validate_no_control_chars "$pass_in"; then
+                    SOCKS_PASS="$pass_in"
+                    break
+                fi
+                warn "密码不能为空且不能包含控制字符"
+            fi
+        done
+    else
+        SOCKS_METHOD=""
+        local default_auth_yn="Y"
+        if [[ "$ARG_AUTH_MODE" == "no-auth" ]] || [[ "$was_installed" == "true" && "${OLD_PROTO:-socks5}" == "socks5" && "$SOCKS_AUTH" == "false" && "$ARG_AUTH_MODE" != "auth" ]]; then
+            default_auth_yn="N"
+        fi
+        local auth_in
+        auth_in="$(prompt_input "3) 是否启用用户名与密码认证? (Y/n)" "$default_auth_yn")"
+        if [[ "$auth_in" =~ ^[nN]$ ]]; then
+            SOCKS_AUTH="false"
+            SOCKS_USER=""
+            SOCKS_PASS=""
+        else
+            SOCKS_AUTH="true"
+            local def_user="${ARG_USER:-${SOCKS_USER:-$(random_username)}}"
+            local def_pass="${ARG_PASS:-${SOCKS_PASS:-$(random_alnum 18)}}"
+            SOCKS_USER="$(prompt_input "   请输入认证用户名" "$def_user")"
+            SOCKS_PASS="$(prompt_input "   请输入认证密码" "$def_pass")"
+        fi
     fi
 
-    # 3. UDP Associate 支持
+    # 4. UDP 支持
     local default_udp_yn="Y"
     if [[ "$ARG_UDP_MODE" == "false" ]] || [[ "$was_installed" == "true" && "$SOCKS_UDP" == "false" && "$ARG_UDP_MODE" != "true" ]]; then
         default_udp_yn="N"
     fi
+    local udp_prompt="4) 是否启用 UDP 转发? (Y/n)"
+    [[ "$SOCKS_PROTO" == "socks5" ]] && udp_prompt="4) 是否启用 UDP Associate 转发? (Y/n)"
     local udp_in
-    udp_in="$(prompt_input "3) 是否启用 UDP Associate 转发? (Y/n)" "$default_udp_yn")"
+    udp_in="$(prompt_input "$udp_prompt" "$default_udp_yn")"
     if [[ "$udp_in" =~ ^[nN]$ ]]; then
         SOCKS_UDP="false"
         SOCKS_UDP_MIN=""
         SOCKS_UDP_MAX=""
     else
         SOCKS_UDP="true"
-        local def_range
-        if [[ -n "$ARG_UDP_RANGE" ]]; then
-            def_range="$ARG_UDP_RANGE"
-        elif [[ "$was_installed" == "true" && "${OLD_PORT:-}" == "$SOCKS_PORT" && -n "$SOCKS_UDP_MIN" && -n "$SOCKS_UDP_MAX" ]]; then
-            def_range="${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
+        if [[ "$SOCKS_PROTO" == "ss" ]]; then
+            SOCKS_UDP_MIN="$SOCKS_PORT"
+            SOCKS_UDP_MAX="$SOCKS_PORT"
+            info "Shadowsocks UDP 将直接复用端口 ${SOCKS_PORT}/udp"
         else
-            def_range="$(compute_default_udp_range "$SOCKS_PORT")"
-        fi
-        while true; do
-            local r_in
-            r_in="$(prompt_input "   UDP 中继端口池范围 (MIN-MAX)" "$def_range")"
-            if validate_udp_range "$r_in"; then
-                SOCKS_UDP_MIN="${r_in%-*}"
-                SOCKS_UDP_MAX="${r_in#*-}"
-                break
+            local def_range
+            if [[ -n "$ARG_UDP_RANGE" ]]; then
+                def_range="$ARG_UDP_RANGE"
+            elif [[ "$was_installed" == "true" && "${OLD_PROTO:-socks5}" == "socks5" && "${OLD_PORT:-}" == "$SOCKS_PORT" && -n "$SOCKS_UDP_MIN" && -n "$SOCKS_UDP_MAX" ]]; then
+                def_range="${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX}"
+            else
+                def_range="$(compute_default_udp_range "$SOCKS_PORT")"
             fi
-            warn "端口范围格式无效，请按 MIN-MAX 输入 (例如 ${def_range})"
-        done
+            while true; do
+                local r_in
+                r_in="$(prompt_input "   UDP 中继端口池范围 (MIN-MAX)" "$def_range")"
+                if validate_udp_range "$r_in"; then
+                    SOCKS_UDP_MIN="${r_in%-*}"
+                    SOCKS_UDP_MAX="${r_in#*-}"
+                    break
+                fi
+                warn "端口范围格式无效，请按 MIN-MAX 输入 (例如 ${def_range})"
+            done
+        fi
     fi
 
-    # 4. 监听地址
+    # 5. 监听地址
     local def_listen_disp="${SOCKS_LISTEN:-all}"
     [[ "$ARG_LISTEN_SET" == "true" ]] && def_listen_disp="${ARG_LISTEN:-all}"
     local listen_in
-    listen_in="$(prompt_input "4) 监听地址 (all 表示 IPv4/IPv6 双栈，或填 0.0.0.0 / 127.0.0.1 / 具体IP)" "$def_listen_disp")"
+    listen_in="$(prompt_input "5) 监听地址 (all 表示 IPv4/IPv6 双栈，或填 0.0.0.0 / 127.0.0.1 / 具体IP)" "$def_listen_disp")"
     if [[ "$listen_in" == "all" || "$listen_in" == "*" ]]; then
         SOCKS_LISTEN=""
     else
         SOCKS_LISTEN="$listen_in"
     fi
 
-    # 5. 客户端来源 IP 白名单
+    # 6. 客户端来源 IP 白名单
     local def_allow_disp="${SOCKS_ALLOW_IPS:-none}"
     [[ "$ARG_ALLOW_IPS_SET" == "true" ]] && def_allow_disp="${ARG_ALLOW_IPS:-none}"
     local allow_in
-    allow_in="$(prompt_input "5) 客户端来源 IP/CIDR 白名单，多个逗号分隔 (none 表示不限制)" "$def_allow_disp")"
+    allow_in="$(prompt_input "6) 客户端来源 IP/CIDR 白名单，多个逗号分隔 (none 表示不限制)" "$def_allow_disp")"
     if [[ "$allow_in" == "none" || "$allow_in" == "clear" ]]; then
         SOCKS_ALLOW_IPS=""
     else
         SOCKS_ALLOW_IPS="$allow_in"
     fi
 
-    # 6. 出站网卡或源 IP 绑定
+    # 7. 出站网卡或源 IP 绑定
     local def_out_disp="${SOCKS_OUTBOUND:-none}"
     [[ "$ARG_OUTBOUND_SET" == "true" ]] && def_out_disp="${ARG_OUTBOUND:-none}"
     local out_in
-    out_in="$(prompt_input "6) 指定出站网卡名或出站源 IP (如 eth0 / wgcf / 1.2.3.4，none 表示系统默认)" "$def_out_disp")"
+    out_in="$(prompt_input "7) 指定出站网卡名或出站源 IP (如 eth0 / wgcf / 1.2.3.4，none 表示系统默认)" "$def_out_disp")"
     if [[ "$out_in" == "none" || "$out_in" == "clear" ]]; then
         SOCKS_OUTBOUND=""
     else
@@ -1251,19 +1594,8 @@ print_connection_info() {
     fi
 
     local listen_desc="${SOCKS_LISTEN:-:: (IPv4/IPv6 双栈)}"
-    local udp_desc="已禁用 (仅 TCP)"
     local clash_udp="false"
-    if [[ "$SOCKS_UDP" == "true" ]]; then
-        udp_desc="已启用 (UDP 中继端口池: ${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX})"
-        clash_udp="true"
-    fi
-
-    local enc_user="" enc_pass="" auth_prefix=""
-    if [[ "$SOCKS_AUTH" == "true" ]]; then
-        enc_user="$(urlencode "$SOCKS_USER")"
-        enc_pass="$(urlencode "$SOCKS_PASS")"
-        auth_prefix="${enc_user}:${enc_pass}@"
-    fi
+    [[ "$SOCKS_UDP" == "true" ]] && clash_udp="true"
 
     local host_for_uri="$display_host"
     if [[ "$host_for_uri" == *:* && "$host_for_uri" != \[*\] ]]; then
@@ -1272,63 +1604,133 @@ print_connection_info() {
 
     echo ""
     echo -e "${BOLD}============================================================${NC}"
-    success "GOST SOCKS5 服务状态与连接配置"
+    if [[ "$SOCKS_PROTO" == "ss" ]]; then
+        success "GOST Shadowsocks 服务状态与连接配置"
+    else
+        success "GOST SOCKS5 服务状态与连接配置"
+    fi
     echo "------------------------------------------------------------"
+    echo "  协议类型   : $( [[ "$SOCKS_PROTO" == "ss" ]] && echo "Shadowsocks" || echo "SOCKS5" )"
     echo "  内核版本   : ${gost_ver}"
     echo "  服务状态   : ${svc_state} (${SERVICE_NAME}.service)"
     echo "  配置文件   : ${CONFIG_FILE}"
     echo "  监听地址   : ${listen_desc}"
     echo "  TCP 端口   : ${SOCKS_PORT}"
-    echo "  UDP 转发   : ${udp_desc}"
-    if [[ "$SOCKS_AUTH" == "true" ]]; then
-        echo "  认证方式   : 用户名 + 密码"
-        echo "  用户名     : ${SOCKS_USER}"
-        echo "  密码       : ${SOCKS_PASS}"
-    else
-        echo "  认证方式   : 免密 (无认证)"
-    fi
-    echo "  来源白名单 : ${SOCKS_ALLOW_IPS:-不限制}"
-    echo "  出站绑定   : ${SOCKS_OUTBOUND:-系统默认路由}"
-    echo "------------------------------------------------------------"
-    echo -e "${CYAN}  [1] 标准 SOCKS5 链接:${NC}"
-    if [[ -n "$pub_v4" && "$SOCKS_LISTEN" != "::1" ]]; then
-        echo "      socks5://${auth_prefix}${pub_v4}:${SOCKS_PORT}"
-    else
-        echo "      socks5://${auth_prefix}${host_for_uri}:${SOCKS_PORT}"
-    fi
-    if [[ -n "$pub_v6" && "$SOCKS_LISTEN" != "0.0.0.0" && "$SOCKS_LISTEN" != "127.0.0.1" ]]; then
-        echo "      socks5://${auth_prefix}[${pub_v6}]:${SOCKS_PORT}"
-    fi
 
-    echo ""
-    echo -e "${CYAN}  [2] Clash / Mihomo 节点配置片段:${NC}"
-    echo "      proxies:"
-    echo "        - name: \"SOCKS5-${display_host}\""
-    echo "          type: socks5"
-    echo "          server: $(yaml_quote "$display_host")"
-    echo "          port: ${SOCKS_PORT}"
-    if [[ "$SOCKS_AUTH" == "true" ]]; then
-        echo "          username: $(yaml_quote "$SOCKS_USER")"
+    if [[ "$SOCKS_PROTO" == "ss" ]]; then
+        if [[ "$SOCKS_UDP" == "true" ]]; then
+            echo "  UDP 转发   : 已启用 (复用端口: ${SOCKS_PORT}/udp)"
+        else
+            echo "  UDP 转发   : 已禁用 (仅 TCP)"
+        fi
+        echo "  加密算法   : ${SOCKS_METHOD}"
+        echo "  密码/密钥  : ${SOCKS_PASS}"
+        echo "  来源白名单 : ${SOCKS_ALLOW_IPS:-不限制}"
+        echo "  出站绑定   : ${SOCKS_OUTBOUND:-系统默认路由}"
+        echo "------------------------------------------------------------"
+
+        local ss_userinfo=""
+        if (( $(ss_method_required_key_bytes "$SOCKS_METHOD") > 0 )); then
+            # SS-2022 SIP022 URI 格式: ss://method:urlencoded_psk@host:port#tag
+            ss_userinfo="${SOCKS_METHOD}:$(urlencode "$SOCKS_PASS")"
+        else
+            # Classic AEAD SIP002 URI 格式: ss://base64(method:pass)@host:port#tag
+            ss_userinfo="$(base64_encode_str "${SOCKS_METHOD}:${SOCKS_PASS}")"
+        fi
+        local ss_tag
+        ss_tag="$(urlencode "SS-${display_host}")"
+
+        echo -e "${CYAN}  [1] 标准 Shadowsocks (ss://) 分享链接:${NC}"
+        if [[ -n "$pub_v4" && "$SOCKS_LISTEN" != "::1" ]]; then
+            echo "      ss://${ss_userinfo}@${pub_v4}:${SOCKS_PORT}#${ss_tag}"
+        else
+            echo "      ss://${ss_userinfo}@${host_for_uri}:${SOCKS_PORT}#${ss_tag}"
+        fi
+        if [[ -n "$pub_v6" && "$SOCKS_LISTEN" != "0.0.0.0" && "$SOCKS_LISTEN" != "127.0.0.1" ]]; then
+            echo "      ss://${ss_userinfo}@[${pub_v6}]:${SOCKS_PORT}#${ss_tag}"
+        fi
+
+        echo ""
+        echo -e "${CYAN}  [2] Clash / Mihomo 节点配置片段:${NC}"
+        echo "      proxies:"
+        echo "        - name: \"SS-${display_host}\""
+        echo "          type: ss"
+        echo "          server: $(yaml_quote "$display_host")"
+        echo "          port: ${SOCKS_PORT}"
+        echo "          cipher: $(yaml_quote "$SOCKS_METHOD")"
         echo "          password: $(yaml_quote "$SOCKS_PASS")"
-    fi
-    echo "          udp: ${clash_udp}"
+        echo "          udp: ${clash_udp}"
 
-    echo ""
-    echo -e "${CYAN}  [3] Telegram 一键代理链接:${NC}"
-    if [[ "$SOCKS_AUTH" == "true" ]]; then
-        echo "      https://t.me/socks?server=${display_host}&port=${SOCKS_PORT}&user=${enc_user}&pass=${enc_pass}"
-        echo "      tg://socks?server=${display_host}&port=${SOCKS_PORT}&user=${enc_user}&pass=${enc_pass}"
+        echo ""
+        echo -e "${CYAN}  [3] 客户端本地验证示例 (使用 gost 转发为本地 SOCKS5 测试):${NC}"
+        local enc_ss_pass
+        enc_ss_pass="$(urlencode "$SOCKS_PASS")"
+        echo "      gost -L socks5://127.0.0.1:1080 -F $(shell_quote "ss://${SOCKS_METHOD}:${enc_ss_pass}@${host_for_uri}:${SOCKS_PORT}")"
+        echo "      curl --socks5-hostname 127.0.0.1:1080 https://ipinfo.io"
     else
-        echo "      https://t.me/socks?server=${display_host}&port=${SOCKS_PORT}"
-        echo "      tg://socks?server=${display_host}&port=${SOCKS_PORT}"
-    fi
+        local udp_desc="已禁用 (仅 TCP)"
+        if [[ "$SOCKS_UDP" == "true" ]]; then
+            udp_desc="已启用 (UDP 中继端口池: ${SOCKS_UDP_MIN}-${SOCKS_UDP_MAX})"
+        fi
+        echo "  UDP 转发   : ${udp_desc}"
+        if [[ "$SOCKS_AUTH" == "true" ]]; then
+            echo "  认证方式   : 用户名 + 密码"
+            echo "  用户名     : ${SOCKS_USER}"
+            echo "  密码       : ${SOCKS_PASS}"
+        else
+            echo "  认证方式   : 免密 (无认证)"
+        fi
+        echo "  来源白名单 : ${SOCKS_ALLOW_IPS:-不限制}"
+        echo "  出站绑定   : ${SOCKS_OUTBOUND:-系统默认路由}"
+        echo "------------------------------------------------------------"
 
-    echo ""
-    echo -e "${CYAN}  [4] 终端 curl 连通性测试命令:${NC}"
-    if [[ "$SOCKS_AUTH" == "true" ]]; then
-        echo "      curl --socks5-hostname ${host_for_uri}:${SOCKS_PORT} --proxy-user $(shell_quote "${SOCKS_USER}:${SOCKS_PASS}") https://ipinfo.io"
-    else
-        echo "      curl --socks5-hostname ${host_for_uri}:${SOCKS_PORT} https://ipinfo.io"
+        local enc_user="" enc_pass="" auth_prefix=""
+        if [[ "$SOCKS_AUTH" == "true" ]]; then
+            enc_user="$(urlencode "$SOCKS_USER")"
+            enc_pass="$(urlencode "$SOCKS_PASS")"
+            auth_prefix="${enc_user}:${enc_pass}@"
+        fi
+
+        echo -e "${CYAN}  [1] 标准 SOCKS5 链接:${NC}"
+        if [[ -n "$pub_v4" && "$SOCKS_LISTEN" != "::1" ]]; then
+            echo "      socks5://${auth_prefix}${pub_v4}:${SOCKS_PORT}"
+        else
+            echo "      socks5://${auth_prefix}${host_for_uri}:${SOCKS_PORT}"
+        fi
+        if [[ -n "$pub_v6" && "$SOCKS_LISTEN" != "0.0.0.0" && "$SOCKS_LISTEN" != "127.0.0.1" ]]; then
+            echo "      socks5://${auth_prefix}[${pub_v6}]:${SOCKS_PORT}"
+        fi
+
+        echo ""
+        echo -e "${CYAN}  [2] Clash / Mihomo 节点配置片段:${NC}"
+        echo "      proxies:"
+        echo "        - name: \"SOCKS5-${display_host}\""
+        echo "          type: socks5"
+        echo "          server: $(yaml_quote "$display_host")"
+        echo "          port: ${SOCKS_PORT}"
+        if [[ "$SOCKS_AUTH" == "true" ]]; then
+            echo "          username: $(yaml_quote "$SOCKS_USER")"
+            echo "          password: $(yaml_quote "$SOCKS_PASS")"
+        fi
+        echo "          udp: ${clash_udp}"
+
+        echo ""
+        echo -e "${CYAN}  [3] Telegram 一键代理链接:${NC}"
+        if [[ "$SOCKS_AUTH" == "true" ]]; then
+            echo "      https://t.me/socks?server=${display_host}&port=${SOCKS_PORT}&user=${enc_user}&pass=${enc_pass}"
+            echo "      tg://socks?server=${display_host}&port=${SOCKS_PORT}&user=${enc_user}&pass=${enc_pass}"
+        else
+            echo "      https://t.me/socks?server=${display_host}&port=${SOCKS_PORT}"
+            echo "      tg://socks?server=${display_host}&port=${SOCKS_PORT}"
+        fi
+
+        echo ""
+        echo -e "${CYAN}  [4] 终端 curl 连通性测试命令:${NC}"
+        if [[ "$SOCKS_AUTH" == "true" ]]; then
+            echo "      curl --socks5-hostname ${host_for_uri}:${SOCKS_PORT} --proxy-user $(shell_quote "${SOCKS_USER}:${SOCKS_PASS}") https://ipinfo.io"
+        else
+            echo "      curl --socks5-hostname ${host_for_uri}:${SOCKS_PORT} https://ipinfo.io"
+        fi
     fi
     echo -e "${BOLD}============================================================${NC}"
 }
@@ -1398,16 +1800,22 @@ run_management_menu() {
             svc_state="running"
         fi
 
+        local cur_proto_label="SOCKS5"
+        if [[ -r "$ENV_FILE" ]]; then
+            load_existing_env
+            [[ "$SOCKS_PROTO" == "ss" ]] && cur_proto_label="Shadowsocks"
+        fi
+
         echo ""
         echo -e "${BOLD}============================================================${NC}"
-        echo -e "${CYAN}  GOST v3 SOCKS5 服务管理面板${NC} (当前状态: ${svc_state})"
+        echo -e "${CYAN}  GOST v3 代理服务管理面板${NC} (协议: ${cur_proto_label} | 状态: ${svc_state})"
         echo -e "${BOLD}============================================================${NC}"
         echo "  1) 查看当前状态与客户端连接信息"
-        echo "  2) 修改配置参数 (端口 / 账密 / UDP / 白名单 / 出口)"
+        echo "  2) 修改配置参数 (协议 / 端口 / 账密与加密 / UDP / 白名单 / 出口)"
         echo "  3) 重启服务"
         echo "  4) 停止 / 启动 服务"
         echo "  5) 升级 GOST 内核版本"
-        echo "  6) 卸载 SOCKS5 服务"
+        echo "  6) 卸载代理服务"
         echo "  0) 退出"
         echo "------------------------------------------------------------"
 
