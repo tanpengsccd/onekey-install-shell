@@ -69,4 +69,26 @@ Linux debian12 常自用shell脚本.
   - 连接示例（默认 SSH 端口 22）：`et root@服务器IP`
   - 若 SSH 为非默认端口（如 `10022`）：`et --ssh-option="Port=10022" root@服务器IP:2022`
 
+## 安装部署 SOCKS5 代理服务（基于 GOST v3，支持 TCP + UDP）
+  适配 Debian 11 / 12 / 13 与 Ubuntu，使用独立 `gost-socks.service` 管理，自动联动放行/清理 `ufw` / `firewalld` 规则，部署完成后输出 `socks5://` 链接、Clash/Mihomo 节点配置、Telegram 一键代理链接及 `curl` 验证命令。
+  ```shell
+  # 交互式向导 / 运维管理菜单（未安装进入分步配置，已安装进入管理菜单）
+  bash <(curl -fsSL iilog.com/socks.sh)
+
+  # 全自动一键部署（随机高端口 10000-60000 + 随机强账密 + 开启 TCP/UDP）
+  bash <(curl -fsSL iilog.com/socks.sh) -y
+
+  # 一键指定端口与账号密码
+  bash <(curl -fsSL iilog.com/socks.sh) -p 20808 -u myuser -P MyStrongPass123
+
+  # 进阶：限制客户端来源 IP 白名单、指定出站网卡/源 IP、使用 GitHub 加速前缀
+  bash <(curl -fsSL iilog.com/socks.sh) -p 20808 --allow-ip 1.2.3.4,5.6.0.0/16 --out-ip 198.51.100.10 --gh-proxy https://gh-proxy.com/
+
+  # 查看当前状态与连接信息 / 升级内核 / 卸载服务
+  bash <(curl -fsSL iilog.com/socks.sh) --info
+  bash <(curl -fsSL iilog.com/socks.sh) --update
+  bash <(curl -fsSL iilog.com/socks.sh) --uninstall
+  ```
+
+
 
