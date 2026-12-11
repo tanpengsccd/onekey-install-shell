@@ -98,5 +98,25 @@ Linux debian12 常自用shell脚本.
   bash <(curl -fsSL iilog.com/socks.sh) --uninstall
   ```
 
+## 配置 Docker Compose 快捷命令 `dc`
+  适配各种 Linux 发行版与新旧 Docker Compose 版本，默认创建 `/usr/local/bin/dc`（不与包管理器或系统自带的 GNU 计算器 `/usr/bin/dc` 冲突）：
+  - 优先封装 `exec docker compose "$@"`，兼容任意插件安装路径，无需额外安装旧版 `docker-compose`；
+  - 若未检测到 `docker compose` 插件，自动回退查找独立版 `docker-compose` 或插件二进制并创建软链接。
+  ```shell
+  # 默认创建 /usr/local/bin/dc
+  bash <(curl -fsSL iilog.com/setup-dc.sh)
+
+  # 自定义命令名（例如同时创建 docker-compose 或 DC）
+  bash <(curl -fsSL iilog.com/setup-dc.sh) -n docker-compose
+
+  # 卸载已创建的快捷命令
+  bash <(curl -fsSL iilog.com/setup-dc.sh) --uninstall
+  ```
+  - 一行命令版（新机器已装好官方 Docker 时可直接粘贴终端；若当前已是 root 且未安装 `sudo`，去掉开头的 `sudo` 即可）：
+    ```shell
+    sudo sh -c 'rm -f /usr/local/bin/dc && printf "#!/bin/sh\nexec docker compose \"\$@\"\n" > /usr/local/bin/dc && chmod +x /usr/local/bin/dc'
+    ```
+
+
 
 
